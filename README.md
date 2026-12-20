@@ -100,14 +100,71 @@ The binary is `target/release/sovereign` on Unix and `target/release/sovereign.e
 Add another directory with `ingest`, merge segments with `compact`, or use `query --exact` for an
 exact scan. Force a supported backend with `--simd avx2` or `--simd scalar`.
 
-> **About the embedder.** The bundled `HashEmbedder` is a deterministic *feature-hashing* model
-> (lowercased unigrams + bigrams hashed into signed buckets). It needs no GPU or download, which
-> makes the engine demonstrable end to end — but it measures **lexical** overlap, not meaning, and
-> hash collisions add noise. Real deployments implement the four-method
-> [`Embedder`](crates/sovereign-pipeline/src/embed.rs) trait for ONNX Runtime, candle,
-> llama.cpp or an HTTP API. The CLI checks the embedder fingerprint against the store.
-> Library callers must supply query vectors from the same embedding model. The historical
-> ingestion measurements used the hash embedder.
+### Embedding backends
+
+`ingest` and `query` take `--embedder hash|http` (default `hash`). A store records its
+embedder's fingerprint in the manifest and every segment header. `query` refuses to search when
+the configured embedder's fingerprint differs, and it refuses before any query text is sent.
+
+**`hash` (default).** The bundled `HashEmbedder` is a deterministic *feature-hashing* model
+(lowercased unigrams + bigrams hashed into signed buckets). It needs no network, GPU or download,
+which makes the engine demonstrable end to end, but it measures **lexical** overlap, not meaning,
+and hash collisions add noise. Stores created by v0.1.0 use it and remain readable and queryable
+unchanged.
+
+**`http` (OpenAI-compatible).** Sends chunk text (at ingest) and query text (at query time) to
+`POST {--embed-url}/embeddings` with `{"model", "input", "dimensions"?}`, and reads
+`data[*].embedding`. There is **no default endpoint**: nothing leaves the machine unless you pass
+`--embedder http` and a URL. The API key is read from the environment variable named by
+`--embed-api-key-env` (default `SOVEREIGN_EMBED_API_KEY`). It is never accepted on the command
+line, and it is redacted from error messages.
+
+```sh
+# Hosted API (`--embed-dimensions` is optional; only some models support it)
+export SOVEREIGN_EMBED_API_KEY=...        # your key; not stored anywhere by sovereign
+sovereign ingest ./docs -i .sem --embedder http \
+  --embed-url https://api.openai.com/v1 --embed-model text-embedding-3-small --embed-dimensions 512
+sovereign query -i .sem "how are segments published?" --embedder http \
+  --embed-url https://api.openai.com/v1 --embed-model text-embedding-3-small --embed-dimensions 512
+
+# Local OpenAI-compatible server (e.g. Ollama, vLLM, llama.cpp server); no key needed
+export SOVEREIGN_EMBED_URL=http://localhost:11434/v1 SOVEREIGN_EMBED_MODEL=nomic-embed-text
+sovereign ingest ./docs -i .local --embedder http
+sovereign query  -i .local --embedder http "lock-free ring buffer"
+```
+
+Behavior worth knowing:
+
+* **Fingerprint = normalized base URL + model + output dimension + whether `dimensions` is sent.**
+  Query with exactly the ingest settings. Changing the host, port or model means re-ingesting.
+* **Dimension.** Without `--embed-dimensions` or `--dim`, `ingest` reuses an existing store's
+  dimension. For a new store it learns the native dimension from one probe request containing
+  the fixed text `dimension probe`. `query` uses the store's dimension.
+* **Validation.** Every response is checked for vector count, a valid `index` permutation (used
+  to restore input order), dimensionality and finite values. Vectors are L2-normalized (the CLI's
+  stores use cosine), and all-zero vectors are rejected.
+* **Network.** Connect timeout 10 s and request timeout 120 s (`--embed-connect-timeout`,
+  `--embed-timeout`). Up to 2 retries with backoff on timeouts, connection errors and HTTP
+  408/429/5xx (`--embed-retries`; `Retry-After` in seconds is honored, capped at 30 s).
+  Redirects are refused. TLS uses rustls with the bundled Mozilla (webpki) roots, not the OS
+  trust store. At most 4 concurrent requests by default (`--workers`).
+* **Proxies.** Loopback endpoints (`localhost`, `127.0.0.0/8`, `::1`) never use a proxy. Remote
+  endpoints use the first of `ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY` that is set (in either
+  case), for both `http://` and `https://` URLs, and honor `NO_PROXY`.
+* **Credentials.** An API key is only sent over `https://`, or over `http://` to a loopback host.
+  A remote `http://` endpoint with a key configured is refused. Unset the key variable to use an
+  unauthenticated plain-HTTP server.
+* **Empty input.** An empty query (or an empty input string, for library callers) is rejected
+  before any request is made.
+* Requests are not split by token count. Chunks are capped by `--max-chunk-bytes` (default 2400
+  bytes, roughly 600 tokens). Models with smaller input limits need a smaller value, or the
+  server must truncate.
+
+Library callers can implement the four-method
+[`Embedder`](crates/sovereign-pipeline/src/embed.rs) trait for other runtimes (ONNX Runtime,
+candle, llama.cpp). `HttpEmbedder` lives behind the `sovereign-pipeline` cargo feature `http`
+(which the CLI enables). Library callers who search a store directly must supply query vectors
+from the same embedding model. The historical ingestion measurements used the hash embedder.
 
 ### Library usage
 
@@ -617,7 +674,11 @@ Highlights:
 * SPSC ring: FIFO under wraparound, 200k-message cross-thread stream with backpressure, exactly-once
   drop of undelivered items, close semantics;
 * chunker: zero-copy (pointer identity), UTF-8 boundary safety, fence atomicity, section headings;
-* end-to-end: files → pipeline → store → query → decoded payload.
+* end-to-end: files → pipeline → store → query → decoded payload;
+* HTTP embedder against a local mock server (no credentials or external network): ordering,
+  normalization, wrong dimensions, missing/malformed/non-finite vectors, provider errors without
+  key leakage, retries, timeouts, refused redirects; CLI `ingest`/`query` model-consistency checks
+  and the unchanged 0.1.0 hash fingerprint.
 
 ---
 
@@ -625,6 +686,7 @@ Highlights:
 
 - [ ] Tombstone bitmap + filtered search (pre-filter during graph traversal)
 - [ ] Scalar (int8) and product quantization with AVX-512 VNNI / `vpdpbusd` kernels
+- [x] OpenAI-compatible HTTP embedder (v0.2.0)
 - [ ] ONNX Runtime embedder (`ort`) with dynamic batching
 - [ ] tree-sitter chunker for exact AST boundaries
 - [ ] `ratatui` dashboard for live pipeline metrics

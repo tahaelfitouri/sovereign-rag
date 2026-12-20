@@ -18,7 +18,7 @@ path = "src/main.rs"
 tempfile = { workspace = true }
 sovereign-core = { workspace = true }
 sovereign-index = { workspace = true }
-sovereign-pipeline = { workspace = true }
+sovereign-pipeline = { workspace = true, features = ["http"] }
 anyhow = { workspace = true }
 clap = { workspace = true }
 console = { workspace = true }
@@ -26,6 +26,9 @@ indicatif = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

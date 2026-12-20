@@ -5,6 +5,8 @@
 //! lowercase word unigrams and bigrams are hashed into signed buckets ("the hashing trick",
 //! Weinberger et al. 2009). It captures lexical overlap, not semantics — but it is fast, works
 //! offline, and makes the whole engine demonstrable end-to-end without a GPU or model download.
+//! For semantic embeddings, enable the `http` feature and use `HttpEmbedder` (an
+//! OpenAI-compatible client).
 
 use std::fmt;
 
@@ -215,5 +217,13 @@ mod tests {
         assert!(e.embed_batch(&["x"], &mut small).is_err());
         assert!(HashEmbedder::new(4).is_err());
         assert_ne!(e.fingerprint(), HashEmbedder::new(65).unwrap().fingerprint());
+    }
+
+    #[test]
+    fn fingerprint_matches_v0_1_0() {
+        // Stores written by 0.1.0 carry this value in every segment header and the manifest;
+        // changing it would make them unqueryable.
+        let e = HashEmbedder::new(HashEmbedder::DEFAULT_DIM).unwrap();
+        assert_eq!(e.fingerprint(), 0x19ef_65a0_f886_4079);
     }
 }
