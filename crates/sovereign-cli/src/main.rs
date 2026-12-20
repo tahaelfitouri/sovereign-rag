@@ -119,9 +119,9 @@ pub struct IngestArgs {
     pub paths: Vec<PathBuf>,
     #[command(flatten)]
     pub store: StoreArg,
-    /// Embedding dimension, fixed at store creation. hash: default 384. http: the model's
-    /// expected native dimension (default: discovered with one probe request); see
-    /// --embed-dimensions to request a reduced dimension instead.
+    /// Embedding dimension, fixed at store creation. Default: the existing store's dimension;
+    /// for a new store, 384 (hash) or the model's native dimension, discovered with one probe
+    /// request (http). See --embed-dimensions to request a reduced dimension instead.
     #[arg(long)]
     pub dim: Option<usize>,
     /// Target chunk size in bytes.

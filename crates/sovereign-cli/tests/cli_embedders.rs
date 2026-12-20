@@ -20,7 +20,9 @@ fn mock_server(dim: usize) -> (String, RequestLog) {
     let log = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&log);
     std::thread::spawn(move || {
-        let e = HashEmbedder::new(dim).unwrap();
+        // HashEmbedder needs >= 8 dims; smaller mocks use a prefix with a non-zero first value.
+        let hd = dim.max(8);
+        let e = HashEmbedder::new(hd).unwrap();
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { return };
             let mut r = BufReader::new(stream.try_clone().unwrap());
@@ -41,12 +43,18 @@ fn mock_server(dim: usize) -> (String, RequestLog) {
             let req: Value = serde_json::from_slice(&body).unwrap();
             let texts: Vec<&str> =
                 req["input"].as_array().unwrap().iter().map(|t| t.as_str().unwrap()).collect();
-            let mut out = vec![0.0f32; texts.len() * dim];
+            let mut out = vec![0.0f32; texts.len() * hd];
             e.embed_batch(&texts, &mut out).unwrap();
             let data: Vec<Value> = out
-                .chunks(dim)
+                .chunks(hd)
                 .enumerate()
-                .map(|(i, v)| json!({"index": i, "embedding": v}))
+                .map(|(i, v)| {
+                    let mut v = v[..dim].to_vec();
+                    if dim < 8 {
+                        v[0] = 1.0 + v[0].abs();
+                    }
+                    json!({"index": i, "embedding": v})
+                })
                 .collect();
             let payload = json!({"data": data}).to_string();
             seen.lock().unwrap().push((head, req));
@@ -60,14 +68,44 @@ fn mock_server(dim: usize) -> (String, RequestLog) {
     (url, log)
 }
 
-fn sovereign(args: &[&str]) -> Output {
+const PROXY_VARS: [&str; 6] =
+    ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"];
+
+/// Runs the CLI in a child process with a controlled environment (no in-process `set_var`, so
+/// tests cannot race on the environment). `proxy` sets every proxy variable and clears NO_PROXY.
+fn sovereign_with_proxy(args: &[&str], proxy: Option<&str>) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_sovereign"));
-    for var in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
-    {
+    for var in PROXY_VARS.into_iter().chain(["NO_PROXY", "no_proxy"]) {
         cmd.env_remove(var);
+    }
+    if let Some(p) = proxy {
+        for var in PROXY_VARS {
+            cmd.env(var, p);
+        }
     }
     cmd.env_remove("SOVEREIGN_EMBED_URL").env_remove("SOVEREIGN_EMBED_MODEL");
     cmd.env("SOVEREIGN_TEST_KEY", "sk-cli-test").args(args).output().unwrap()
+}
+
+fn sovereign(args: &[&str]) -> Output {
+    sovereign_with_proxy(args, None)
+}
+
+/// A "proxy" that records the first request line of every connection and hangs up.
+fn fake_proxy() -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&log);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            let mut line = String::new();
+            let _ = BufReader::new(stream).read_line(&mut line);
+            seen.lock().unwrap().push(line);
+        }
+    });
+    (url, log)
 }
 
 fn ok(o: &Output) -> String {
@@ -194,4 +232,152 @@ fn help_documents_embedding_options() {
             assert!(out.contains(flag), "`{cmd} --help` lacks {flag}");
         }
     }
+}
+
+#[test]
+fn loopback_endpoints_bypass_env_proxies() {
+    let (proxy, proxy_log) = fake_proxy();
+    let (url, log) = mock_server(64);
+    let port = url.trim_start_matches("http://127.0.0.1:").trim_end_matches("/v1").to_owned();
+    for host in ["127.0.0.1", "localhost"] {
+        let tmp = tempfile::tempdir().unwrap();
+        corpus(tmp.path());
+        let store = tmp.path().join("store");
+        let endpoint = format!("http://{host}:{port}/v1");
+        let out = sovereign_with_proxy(
+            &[
+                "ingest",
+                tmp.path().to_str().unwrap(),
+                "-i",
+                store.to_str().unwrap(),
+                "--no-sync",
+                "--embedder",
+                "http",
+                "--embed-url",
+                &endpoint,
+                "--embed-model",
+                "m",
+                "--embed-api-key-env",
+                "SOVEREIGN_TEST_KEY",
+                "--embed-retries",
+                "0",
+            ],
+            Some(&proxy),
+        );
+        ok(&out);
+    }
+    assert!(proxy_log.lock().unwrap().is_empty(), "loopback traffic hit the proxy");
+    let log = log.lock().unwrap();
+    assert!(
+        !log.is_empty() && log.iter().all(|(h, _)| h.contains("authorization: bearer sk-cli-test"))
+    );
+}
+
+#[test]
+fn remote_endpoints_keep_env_proxy_and_refuse_plaintext_keys() {
+    let (proxy, proxy_log) = fake_proxy();
+    let tmp = tempfile::tempdir().unwrap();
+    corpus(tmp.path());
+    let store = tmp.path().join("store");
+    let base = [
+        "ingest",
+        tmp.path().to_str().unwrap(),
+        "-i",
+        store.to_str().unwrap(),
+        "--no-sync",
+        "--embedder",
+        "http",
+        "--embed-url",
+        "http://embeddings.invalid/v1",
+        "--embed-model",
+        "m",
+        "--embed-retries",
+        "0",
+        "--embed-timeout",
+        "5",
+    ];
+
+    // With an API key, a remote plain-HTTP endpoint is refused before any connection.
+    let mut with_key = base.to_vec();
+    with_key.extend(["--embed-api-key-env", "SOVEREIGN_TEST_KEY"]);
+    let err = fail(&sovereign_with_proxy(&with_key, Some(&proxy)));
+    assert!(err.contains("plain HTTP") && !err.contains("sk-cli-test"), "{err}");
+    assert!(proxy_log.lock().unwrap().is_empty());
+
+    // Without a key the request is allowed and, as before, goes through the environment proxy.
+    let mut no_key = base.to_vec();
+    no_key.extend(["--embed-api-key-env", "SOVEREIGN_TEST_UNSET_KEY_VAR"]);
+    fail(&sovereign_with_proxy(&no_key, Some(&proxy)));
+    let seen = proxy_log.lock().unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].contains("embeddings.invalid"), "{seen:?}");
+}
+
+#[test]
+fn existing_store_dimension_is_reused_without_probing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let docs = tmp.path().join("docs");
+    std::fs::create_dir(&docs).unwrap();
+    corpus(&docs);
+    let store = tmp.path().join("store");
+    let (url, log) = mock_server(64);
+    let ingest = |model: &str| {
+        sovereign(&[
+            "ingest",
+            docs.to_str().unwrap(),
+            "-i",
+            store.to_str().unwrap(),
+            "--no-sync",
+            "--no-dedup",
+            "--embedder",
+            "http",
+            "--embed-url",
+            &url,
+            "--embed-model",
+            model,
+        ])
+    };
+    let probes = || {
+        log.lock().unwrap().iter().filter(|(_, b)| b["input"] == json!(["dimension probe"])).count()
+    };
+    ok(&ingest("m"));
+    assert_eq!(probes(), 1);
+    ok(&ingest("m"));
+    assert_eq!(probes(), 1, "appending to an existing store must not probe");
+
+    // A different model is rejected by the store before any request (no probe, no documents).
+    let before = log.lock().unwrap().len();
+    let err = fail(&ingest("other"));
+    assert!(err.contains("fingerprint"), "{err}");
+    assert_eq!(log.lock().unwrap().len(), before);
+}
+
+#[test]
+fn small_dimension_store_reports_mismatch_and_empty_queries_are_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    corpus(tmp.path());
+    let store = tmp.path().join("store");
+    let store = store.to_str().unwrap();
+    let (url, log) = mock_server(4);
+    let http = ["--embedder", "http", "--embed-url", &url, "--embed-model", "tiny"];
+    let mut ingest = vec!["ingest", tmp.path().to_str().unwrap(), "-i", store, "--no-sync"];
+    ingest.extend(http);
+    ok(&sovereign(&ingest));
+    let before = log.lock().unwrap().len();
+
+    let err = fail(&sovereign(&["query", "cake", "-i", store]));
+    assert!(err.contains("embedder mismatch") && err.contains("minimum 8"), "{err}");
+
+    let mut dims = vec!["query", "cake", "-i", store, "--embed-dimensions", "5"];
+    dims.extend(http);
+    assert!(fail(&sovereign(&dims)).contains("embedder mismatch"));
+
+    let mut empty = vec!["query", "  ", "-i", store];
+    empty.extend(http);
+    assert!(fail(&sovereign(&empty)).contains("query text is empty"));
+    assert_eq!(log.lock().unwrap().len(), before, "refused queries must not reach the endpoint");
+
+    let mut good = vec!["query", "cake", "-i", store];
+    good.extend(http);
+    ok(&sovereign(&good));
 }

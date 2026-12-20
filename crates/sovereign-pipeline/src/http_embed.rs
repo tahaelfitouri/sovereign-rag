@@ -9,6 +9,12 @@
 //! * **No implicit endpoint.** There is no default URL: documents are only ever sent to the
 //!   `base_url` the caller configures. Redirects are refused, so a server cannot forward document
 //!   text (or the API key) to another host.
+//! * **Loopback stays local.** For `localhost`, `127.0.0.0/8` and `::1` endpoints, proxy
+//!   environment variables (`ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY`) are ignored, so a local
+//!   model server is never reached through (or impersonated by) a proxy. Remote endpoints use
+//!   the environment proxy exactly as `ureq` reads it (`NO_PROXY` honored); the proxy settings
+//!   are read once, when the embedder is built.
+//! * **No plaintext credentials.** An API key is refused for a non-loopback `http://` endpoint.
 //! * **Strict validation.** Vector count, `index` permutation, dimensionality and finiteness are
 //!   checked; vectors are L2-normalized (the CLI's stores use the cosine metric) and all-zero
 //!   vectors are rejected.
@@ -19,6 +25,7 @@
 //!   cannot be queried with another.
 
 use std::fmt;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -32,12 +39,15 @@ pub const MAX_HTTP_DIM: usize = 65_536;
 /// in practice, so this only guards against runaway servers).
 const MAX_RESPONSE_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Upper bound on any single retry wait, including a server-advised `Retry-After`.
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(30);
+
 /// Configuration of an [`HttpEmbedder`].
 #[derive(Clone)]
 pub struct HttpEmbedderConfig {
     /// API base URL, e.g. `https://api.openai.com/v1` or `http://localhost:8000/v1`. The client
     /// posts to `{base_url}/embeddings`. Must be `http://` or `https://`, without credentials,
-    /// query string or fragment.
+    /// query string or fragment. `http://` with an API key is only accepted for loopback hosts.
     pub base_url: String,
     /// Model identifier sent as `model`.
     pub model: String,
@@ -92,6 +102,7 @@ pub struct HttpEmbedder {
     name: String,
     dim: usize,
     fingerprint: u64,
+    loopback: bool,
     agent: ureq::Agent,
 }
 
@@ -100,6 +111,7 @@ impl fmt::Debug for HttpEmbedder {
         f.debug_struct("HttpEmbedder")
             .field("cfg", &self.cfg)
             .field("dim", &self.dim)
+            .field("loopback", &self.loopback)
             .field("fingerprint", &format_args!("{:016x}", self.fingerprint))
             .finish_non_exhaustive()
     }
@@ -147,6 +159,38 @@ fn normalize_base_url(raw: &str) -> Result<String, EmbedError> {
         return Err(EmbedError(format!("embedding URL `{url}` must not have a query or fragment")));
     }
     Ok(url.to_owned())
+}
+
+/// Host of a URL already accepted by [`normalize_base_url`] (port and IPv6 brackets removed).
+fn url_host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split('/').next().unwrap_or("");
+    if let Some(v6) = authority.strip_prefix('[') {
+        return v6.split(']').next().unwrap_or("");
+    }
+    authority.rsplit_once(':').map_or(authority, |(h, _)| h)
+}
+
+/// `localhost`, `127.0.0.0/8`, `::1` and IPv4-mapped loopback. Other names (even ones that
+/// happen to resolve to loopback) are treated as remote.
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.strip_suffix('.').unwrap_or(host);
+    if h.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match h.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v| v.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
+/// Wait before retry number `attempt + 1`: the server's `Retry-After` if given, else exponential
+/// backoff from 250 ms; never more than [`MAX_RETRY_WAIT`].
+fn retry_delay(attempt: u32, retry_after: Option<Duration>) -> Duration {
+    retry_after.unwrap_or(Duration::from_millis(250u64 << attempt.min(4))).min(MAX_RETRY_WAIT)
 }
 
 /// Truncates `s` to at most `max` chars (on a char boundary).
@@ -217,18 +261,32 @@ impl HttpEmbedder {
         if cfg.api_key.as_deref().is_some_and(str::is_empty) {
             cfg.api_key = None;
         }
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+        let host = url_host(&cfg.base_url);
+        let loopback = is_loopback_host(host);
+        if cfg.api_key.is_some() && cfg.base_url.starts_with("http://") && !loopback {
+            return Err(EmbedError(format!(
+                "refusing to send an API key over plain HTTP to non-loopback host `{host}`; \
+                 use https:// or unset the API key"
+            )));
+        }
+        // `config_builder()` snapshots the proxy environment (ureq's `Proxy::try_from_env`) once,
+        // here; nothing is re-read per request.
+        let mut builder = ureq::Agent::config_builder()
             .timeout_connect(Some(cfg.connect_timeout))
             .timeout_global(Some(cfg.request_timeout))
             .http_status_as_error(false)
             .max_redirects(0)
-            .user_agent(concat!("sovereign-rag/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .into();
+            .user_agent(concat!("sovereign-rag/", env!("CARGO_PKG_VERSION")));
+        if loopback {
+            // ureq applies ALL_PROXY/HTTPS_PROXY/HTTP_PROXY to every scheme and has no implicit
+            // loopback bypass: without this, `localhost` would be resolved by the proxy.
+            builder = builder.proxy(None);
+        }
+        let agent: ureq::Agent = builder.build().into();
         let endpoint = format!("{}/embeddings", cfg.base_url);
         let fingerprint = Self::compute_fingerprint(&endpoint, &cfg.model, dim, cfg.dimensions);
         let name = format!("openai-compatible:{}", cfg.model);
-        Ok(Self { cfg, endpoint, name, dim, fingerprint, agent })
+        Ok(Self { cfg, endpoint, name, dim, fingerprint, loopback, agent })
     }
 
     fn compute_fingerprint(endpoint: &str, model: &str, dim: usize, req: Option<usize>) -> u64 {
@@ -255,6 +313,12 @@ impl HttpEmbedder {
         &self.endpoint
     }
 
+    /// Whether the endpoint is a loopback host (and therefore bypasses environment proxies).
+    #[must_use]
+    pub fn is_loopback(&self) -> bool {
+        self.loopback
+    }
+
     fn redact(&self, msg: &str) -> String {
         match self.cfg.api_key.as_deref() {
             Some(k) if k.len() >= 4 => msg.replace(k, "[redacted]"),
@@ -269,8 +333,7 @@ impl HttpEmbedder {
             match self.attempt(texts) {
                 Ok(rows) => return Ok(rows),
                 Err(Failure::Transient(e, retry_after)) if attempt < self.cfg.max_retries => {
-                    let backoff = Duration::from_millis(250u64 << attempt.min(4));
-                    let wait = retry_after.unwrap_or(backoff).min(Duration::from_secs(30));
+                    let wait = retry_delay(attempt, retry_after);
                     tracing::warn!(attempt = attempt + 1, ?wait, error = %e, "retrying embedding request");
                     std::thread::sleep(wait);
                     attempt += 1;
@@ -425,6 +488,10 @@ impl Embedder for HttpEmbedder {
         if texts.is_empty() {
             return Ok(());
         }
+        if let Some(i) = texts.iter().position(|t| t.is_empty()) {
+            // OpenAI-compatible APIs reject empty inputs; fail before sending anything.
+            return Err(EmbedError(format!("input {i} is empty; nothing to embed")));
+        }
         let rows = self.request(texts)?;
         let k = sovereign_core::kernels();
         for (i, (row, dst)) in rows.iter().zip(out.chunks_exact_mut(self.dim)).enumerate() {
@@ -484,8 +551,62 @@ mod tests {
     }
 
     #[test]
+    fn loopback_detection() {
+        for (url, host, lo) in [
+            ("http://localhost:11434/v1", "localhost", true),
+            ("http://LOCALHOST./v1", "LOCALHOST.", true),
+            ("http://127.0.0.1/v1", "127.0.0.1", true),
+            ("http://127.8.9.10:80", "127.8.9.10", true),
+            ("http://[::1]:8000/v1", "::1", true),
+            ("http://[::ffff:127.0.0.1]/v1", "::ffff:127.0.0.1", true),
+            ("https://api.openai.com/v1", "api.openai.com", false),
+            ("http://localhost.evil.com/v1", "localhost.evil.com", false),
+            ("http://10.0.0.1:8000", "10.0.0.1", false),
+            ("http://[2001:db8::1]/v1", "2001:db8::1", false),
+        ] {
+            assert_eq!(url_host(url), host, "{url}");
+            assert_eq!(is_loopback_host(host), lo, "{url}");
+        }
+    }
+
+    #[test]
+    fn api_key_requires_https_or_loopback() {
+        let key = |url: &str| {
+            let mut c = HttpEmbedderConfig::new(url, "m");
+            c.api_key = Some("sk-plaintext-check".into());
+            HttpEmbedder::with_dim(c, 8)
+        };
+        let err = key("http://embeddings.example.com/v1").unwrap_err().0;
+        assert!(err.contains("plain HTTP") && !err.contains("sk-plaintext-check"), "{err}");
+        assert!(key("http://10.1.2.3:8000/v1").is_err());
+        for ok in [
+            "https://embeddings.example.com/v1",
+            "http://localhost:8000/v1",
+            "http://127.0.0.1/v1",
+            "http://[::1]:1/v1",
+        ] {
+            assert!(key(ok).is_ok(), "{ok}");
+        }
+        // Without a key, remote plain HTTP is allowed (user's explicit choice of endpoint).
+        assert!(HttpEmbedder::with_dim(HttpEmbedderConfig::new("http://example.com/v1", "m"), 8)
+            .is_ok());
+        assert!(emb("http://localhost:1/v1", "m", 8, None).is_loopback());
+        assert!(!emb("https://example.com/v1", "m", 8, None).is_loopback());
+    }
+
+    #[test]
+    fn retry_delay_backoff_and_cap() {
+        assert_eq!(retry_delay(0, None), Duration::from_millis(250));
+        assert_eq!(retry_delay(2, None), Duration::from_secs(1));
+        assert_eq!(retry_delay(30, None), Duration::from_secs(4));
+        assert_eq!(retry_delay(0, Some(Duration::from_secs(7))), Duration::from_secs(7));
+        assert_eq!(retry_delay(0, Some(Duration::from_secs(3600))), MAX_RETRY_WAIT);
+        assert_eq!(retry_delay(0, Some(Duration::ZERO)), Duration::ZERO);
+    }
+
+    #[test]
     fn config_checks_and_redaction() {
-        let mut c = HttpEmbedderConfig::new("http://h/v1", "m");
+        let mut c = HttpEmbedderConfig::new("https://h/v1", "m");
         c.dimensions = Some(256);
         assert!(HttpEmbedder::with_dim(c.clone(), 512).is_err());
         assert!(HttpEmbedder::with_dim(HttpEmbedderConfig::new("http://h/v1", " "), 8).is_err());

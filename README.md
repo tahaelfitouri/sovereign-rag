@@ -137,17 +137,25 @@ Behavior worth knowing:
 
 * **Fingerprint = normalized base URL + model + output dimension + whether `dimensions` is sent.**
   Query with exactly the ingest settings. Changing the host, port or model means re-ingesting.
-* **Dimension.** Without `--embed-dimensions` or `--dim`, `ingest` learns the native dimension
-  from one probe request containing the fixed text `dimension probe`. `query` uses the store's
-  dimension.
+* **Dimension.** Without `--embed-dimensions` or `--dim`, `ingest` reuses an existing store's
+  dimension. For a new store it learns the native dimension from one probe request containing
+  the fixed text `dimension probe`. `query` uses the store's dimension.
 * **Validation.** Every response is checked for vector count, a valid `index` permutation (used
   to restore input order), dimensionality and finite values. Vectors are L2-normalized (the CLI's
   stores use cosine), and all-zero vectors are rejected.
 * **Network.** Connect timeout 10 s and request timeout 120 s (`--embed-connect-timeout`,
   `--embed-timeout`). Up to 2 retries with backoff on timeouts, connection errors and HTTP
-  408/429/5xx (`--embed-retries`; `Retry-After` in seconds is honored). Redirects are refused.
-  `HTTPS_PROXY`/`NO_PROXY` are honored. TLS uses rustls with the bundled Mozilla (webpki) roots,
-  not the OS trust store. At most 4 concurrent requests by default (`--workers`).
+  408/429/5xx (`--embed-retries`; `Retry-After` in seconds is honored, capped at 30 s).
+  Redirects are refused. TLS uses rustls with the bundled Mozilla (webpki) roots, not the OS
+  trust store. At most 4 concurrent requests by default (`--workers`).
+* **Proxies.** Loopback endpoints (`localhost`, `127.0.0.0/8`, `::1`) never use a proxy. Remote
+  endpoints use the first of `ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY` that is set (in either
+  case), for both `http://` and `https://` URLs, and honor `NO_PROXY`.
+* **Credentials.** An API key is only sent over `https://`, or over `http://` to a loopback host.
+  A remote `http://` endpoint with a key configured is refused. Unset the key variable to use an
+  unauthenticated plain-HTTP server.
+* **Empty input.** An empty query (or an empty input string, for library callers) is rejected
+  before any request is made.
 * Requests are not split by token count. Chunks are capped by `--max-chunk-bytes` (default 2400
   bytes, roughly 600 tokens). Models with smaller input limits need a smaller value, or the
   server must truncate.

@@ -232,3 +232,55 @@ fn redirects_are_not_followed() {
     assert!(err.contains("307") || err.to_lowercase().contains("redirect"), "{err}");
     assert_eq!(mock.requests().len(), 1);
 }
+
+#[test]
+fn transport_retries_are_bounded() {
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut c = cfg(&format!("http://127.0.0.1:{port}/v1"));
+    c.max_retries = 2;
+    let err = embed(&HttpEmbedder::with_dim(c, 3).unwrap(), &["x"]).unwrap_err();
+    assert!(err.contains("gave up after 3 attempts"), "{err}");
+}
+
+#[test]
+fn retry_after_is_honored() {
+    let mock = Mock::spawn(|n, _| match n {
+        0 => Reply::Raw(429, "slow down", vec![("Retry-After", "1")]),
+        _ => ok(&[vec![0.0, 2.0, 0.0]]),
+    });
+    let mut c = cfg(&mock.url);
+    c.max_retries = 1;
+    let t = std::time::Instant::now();
+    assert_eq!(embed(&HttpEmbedder::with_dim(c, 3).unwrap(), &["x"]).unwrap(), vec![0.0, 1.0, 0.0]);
+    // Default backoff for the first retry is 250 ms; waiting >= 1 s proves the header was used.
+    // (The 30 s cap is covered by the `retry_delay` unit test.)
+    assert!(t.elapsed() >= Duration::from_millis(950), "{:?}", t.elapsed());
+    assert_eq!(mock.requests().len(), 2);
+}
+
+#[test]
+fn configured_dimensions_skip_the_probe() {
+    let mock = Mock::spawn(|_, _| ok(&[vec![1.0, 1.0, 1.0, 1.0]]));
+    let mut c = cfg(&mock.url);
+    c.dimensions = Some(4);
+    let e = HttpEmbedder::connect(c).unwrap();
+    assert_eq!(e.dim(), 4);
+    assert!(mock.requests().is_empty(), "connect() with dimensions must not send a probe");
+    embed(&e, &["x"]).unwrap();
+    assert_eq!(mock.requests()[0].body["dimensions"], 4);
+}
+
+#[test]
+fn empty_probe_vector_is_rejected() {
+    let mock = Mock::spawn(|_, _| ok(&[vec![]]));
+    let err = HttpEmbedder::connect(cfg(&mock.url)).unwrap_err().0;
+    assert!(err.contains("0-dimensional probe"), "{err}");
+}
+
+#[test]
+fn empty_input_is_rejected_before_sending() {
+    let mock = Mock::spawn(|_, _| ok(&[vec![1.0, 0.0, 0.0]]));
+    let e = HttpEmbedder::with_dim(cfg(&mock.url), 3).unwrap();
+    assert!(embed(&e, &["ok", ""]).unwrap_err().contains("input 1 is empty"));
+    assert!(mock.requests().is_empty());
+}

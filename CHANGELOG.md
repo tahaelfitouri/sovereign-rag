@@ -17,9 +17,19 @@
   `dimensions` request flag. `query` reports a mismatch (with a hint when the store was built by
   the hash embedder) before sending any text.
 
+- Loopback endpoints (`localhost`, `127.0.0.0/8`, `::1`) bypass `ALL_PROXY`/`HTTPS_PROXY`/
+  `HTTP_PROXY`. Remote endpoints keep using the environment proxy and `NO_PROXY`.
+- An API key is refused for remote `http://` endpoints. It is allowed over `https://`, or over
+  `http://` to a loopback host.
+- Empty query text, and empty library inputs, are rejected before any request is made.
+
 ### Changed
-- `ingest --dim` is now optional. For `hash` it still defaults to 384. For `http` the dimension
-  comes from `--embed-dimensions`, from `--dim`, or from one probe request.
+- `ingest --dim` is now optional. Without it, `ingest` reuses an existing store's dimension (so
+  appending to an HTTP-backed store sends no probe). For a new store, `hash` defaults to 384 and
+  `http` uses `--embed-dimensions` or one probe request.
+- `query` reports configurations that cannot match the store (for example `--embedder hash` on a
+  store with fewer than 8 dimensions, or a different `--embed-dimensions`) as an embedder
+  mismatch.
 - With `--embedder http`, the default number of embedding workers is capped at 4.
 
 ### Compatibility

@@ -75,7 +75,12 @@ pub fn ingest(a: &IngestArgs) -> Result<()> {
     if let Some(p) = &opts.hnsw {
         p.validate()?;
     }
-    let embedder = make_embedder(&a.embed, a.dim)?;
+    // Appending to an existing store: reuse its dimension (no HTTP probe request). An unreadable
+    // store falls through; `open_or_create` below reports the actual error.
+    let dim = a.dim.or_else(|| {
+        IndexStore::open(&a.store.index, OpenOptions::default()).ok().map(|s| s.config().dim)
+    });
+    let embedder = make_embedder(&a.embed, dim)?;
     let dim = embedder.dim();
     let config = SegmentConfig { dim, metric: Metric::Cosine, fingerprint: embedder.fingerprint() };
     let store = IndexStore::open_or_create(&a.store.index, config)
@@ -229,25 +234,47 @@ fn snippet(text: &str, max_chars: usize) -> String {
 }
 
 pub fn query(a: &QueryArgs) -> Result<()> {
+    let text = a.text.join(" ");
+    if a.embed.embedder == EmbedderKind::Http && text.trim().is_empty() {
+        bail!("query text is empty; nothing to send to the embedding endpoint");
+    }
     let store = open_store(&a.store)?;
     let cfg = *store.config();
+    let mismatch = |what: String| {
+        let hint = if HashEmbedder::new(cfg.dim).is_ok_and(|h| h.fingerprint() == cfg.fingerprint) {
+            " (the store was built with `--embedder hash`)"
+        } else {
+            "; pass the same --embedder, --embed-url, --embed-model and --embed-dimensions used at ingest"
+        };
+        anyhow::anyhow!(
+            "embedder mismatch: store {} ({}d) was built with fingerprint {:016x}, but {what}{hint}",
+            a.store.index.display(),
+            cfg.dim,
+            cfg.fingerprint,
+        )
+    };
+    // Configurations that cannot even be built for this store's dimension are mismatches too:
+    // report them as such instead of as a constructor error.
+    match (a.embed.embedder, a.embed.embed_dimensions) {
+        (EmbedderKind::Hash, _) if HashEmbedder::new(cfg.dim).is_err() => {
+            return Err(mismatch(format!(
+                "`--embedder hash` cannot produce {}d vectors (minimum 8)",
+                cfg.dim
+            )));
+        }
+        (EmbedderKind::Http, Some(d)) if d != cfg.dim => {
+            return Err(mismatch(format!("--embed-dimensions {d} was given")));
+        }
+        _ => {}
+    }
     let embedder = make_embedder(&a.embed, Some(cfg.dim))?;
     if embedder.fingerprint() != cfg.fingerprint {
-        let hint = if HashEmbedder::new(cfg.dim).is_ok_and(|h| h.fingerprint() == cfg.fingerprint) {
-            " (the store was built with `--embedder hash`)".to_owned()
-        } else {
-            "; pass the same --embedder, --embed-url, --embed-model and --embed-dimensions used at ingest".to_owned()
-        };
-        bail!(
-            "embedder mismatch: store {} was built with fingerprint {:016x}, but `{}` ({}d) has {:016x}{hint}",
-            a.store.index.display(),
-            cfg.fingerprint,
+        return Err(mismatch(format!(
+            "`{}` has fingerprint {:016x}",
             embedder.name(),
-            cfg.dim,
             embedder.fingerprint()
-        );
+        )));
     }
-    let text = a.text.join(" ");
 
     let t0 = Instant::now();
     let mut qv = vec![0.0f32; cfg.dim];
