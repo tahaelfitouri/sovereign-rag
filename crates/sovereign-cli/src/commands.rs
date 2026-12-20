@@ -12,10 +12,48 @@ use sovereign_index::{
     WriteOptions,
 };
 use sovereign_pipeline::{
-    payload, ChunkerConfig, Embedder, HashEmbedder, IngestConfig, IngestPipeline,
+    payload, ChunkerConfig, Embedder, HashEmbedder, HttpEmbedder, HttpEmbedderConfig, IngestConfig,
+    IngestPipeline,
 };
 
-use crate::{ui, CompactArgs, GraphArgs, IngestArgs, QueryArgs, StoreArg};
+use crate::{ui, CompactArgs, EmbedArgs, EmbedderKind, GraphArgs, IngestArgs, QueryArgs, StoreArg};
+
+/// Builds the configured embedder. `dim` is the known output dimension (the store's, at query
+/// time, or `--dim` at ingest); `None` lets the HTTP backend discover it with a probe request.
+fn make_embedder(e: &EmbedArgs, dim: Option<usize>) -> Result<Arc<dyn Embedder>> {
+    match e.embedder {
+        EmbedderKind::Hash => {
+            // Ignore env-provided URL/model (they may be set globally) but reject an explicit
+            // `--embed-dimensions`, which would otherwise be silently ignored.
+            if e.embed_dimensions.is_some() {
+                bail!("--embed-dimensions requires --embedder http");
+            }
+            let dim = dim.unwrap_or(HashEmbedder::DEFAULT_DIM);
+            Ok(Arc::new(HashEmbedder::new(dim).map_err(|e| anyhow::anyhow!(e))?))
+        }
+        EmbedderKind::Http => {
+            let url = e.embed_url.clone().context(
+                "--embedder http requires --embed-url (or SOVEREIGN_EMBED_URL); there is no default endpoint",
+            )?;
+            let model = e
+                .embed_model
+                .clone()
+                .context("--embedder http requires --embed-model (or SOVEREIGN_EMBED_MODEL)")?;
+            let mut cfg = HttpEmbedderConfig::new(url, model);
+            cfg.api_key = std::env::var(&e.embed_api_key_env).ok().filter(|k| !k.is_empty());
+            cfg.dimensions = e.embed_dimensions;
+            cfg.connect_timeout = Duration::from_secs(e.embed_connect_timeout.max(1));
+            cfg.request_timeout = Duration::from_secs(e.embed_timeout.max(1));
+            cfg.max_retries = e.embed_retries;
+            let emb = match dim {
+                Some(d) => HttpEmbedder::with_dim(cfg, d),
+                None => HttpEmbedder::connect(cfg),
+            }
+            .map_err(|e| anyhow::anyhow!(e))?;
+            Ok(Arc::new(emb))
+        }
+    }
+}
 
 fn write_options(g: &GraphArgs) -> WriteOptions {
     WriteOptions {
@@ -31,15 +69,15 @@ fn backend_line() -> String {
 }
 
 pub fn ingest(a: &IngestArgs) -> Result<()> {
-    let embedder = Arc::new(HashEmbedder::new(a.dim).map_err(|e| anyhow::anyhow!(e))?);
-    let config =
-        SegmentConfig { dim: a.dim, metric: Metric::Cosine, fingerprint: embedder.fingerprint() };
     // Validate graph parameters before doing any work (they are otherwise only checked after the
     // whole pipeline has run, at graph-build time).
     let opts = write_options(&a.graph);
     if let Some(p) = &opts.hnsw {
         p.validate()?;
     }
+    let embedder = make_embedder(&a.embed, a.dim)?;
+    let dim = embedder.dim();
+    let config = SegmentConfig { dim, metric: Metric::Cosine, fingerprint: embedder.fingerprint() };
     let store = IndexStore::open_or_create(&a.store.index, config)
         .with_context(|| format!("opening store {}", a.store.index.display()))?;
 
@@ -51,6 +89,9 @@ pub fn ingest(a: &IngestArgs) -> Result<()> {
     };
     if let Some(w) = a.workers {
         cfg.embed_workers = w;
+    } else if a.embed.embedder == EmbedderKind::Http {
+        // Bound concurrent API requests by default (rate limits).
+        cfg.embed_workers = cfg.embed_workers.min(4);
     }
     let workers = cfg.embed_workers;
     let pipeline = IngestPipeline::new(embedder.clone(), cfg)?;
@@ -62,7 +103,7 @@ pub fn ingest(a: &IngestArgs) -> Result<()> {
         style("ingesting").bold(),
         style(a.store.index.display()).underlined(),
         embedder.name(),
-        a.dim,
+        dim,
         backend_line(),
         workers
     );
@@ -190,11 +231,19 @@ fn snippet(text: &str, max_chars: usize) -> String {
 pub fn query(a: &QueryArgs) -> Result<()> {
     let store = open_store(&a.store)?;
     let cfg = *store.config();
-    let embedder = HashEmbedder::new(cfg.dim).map_err(|e| anyhow::anyhow!(e))?;
+    let embedder = make_embedder(&a.embed, Some(cfg.dim))?;
     if embedder.fingerprint() != cfg.fingerprint {
+        let hint = if HashEmbedder::new(cfg.dim).is_ok_and(|h| h.fingerprint() == cfg.fingerprint) {
+            " (the store was built with `--embedder hash`)".to_owned()
+        } else {
+            "; pass the same --embedder, --embed-url, --embed-model and --embed-dimensions used at ingest".to_owned()
+        };
         bail!(
-            "store was built with a different embedder (fingerprint {:016x}, this build has {:016x})",
+            "embedder mismatch: store {} was built with fingerprint {:016x}, but `{}` ({}d) has {:016x}{hint}",
+            a.store.index.display(),
             cfg.fingerprint,
+            embedder.name(),
+            cfg.dim,
             embedder.fingerprint()
         );
     }

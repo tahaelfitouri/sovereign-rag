@@ -7,7 +7,7 @@ mod ui;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use sovereign_core::Backend;
 
 /// Zero-copy, SIMD-accelerated retrieval engine.
@@ -67,6 +67,50 @@ pub struct GraphArgs {
     pub no_sync: bool,
 }
 
+/// Embedding backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum EmbedderKind {
+    /// Offline, deterministic lexical feature hashing (no network; not semantic).
+    Hash,
+    /// OpenAI-compatible HTTP API (`POST {embed-url}/embeddings`). Sends chunk/query text to the
+    /// configured endpoint.
+    Http,
+}
+
+/// Embedding backend selection, shared by `ingest` and `query`. A store must be queried with
+/// exactly the configuration it was ingested with (checked via the stored fingerprint).
+#[derive(Debug, Args, Clone)]
+#[command(next_help_heading = "Embedding")]
+pub struct EmbedArgs {
+    /// Embedding backend. `http` sends text only to --embed-url, never to a default endpoint.
+    #[arg(long, value_enum, default_value = "hash")]
+    pub embedder: EmbedderKind,
+    /// [http] API base URL; requests go to `{URL}/embeddings` (e.g. https://api.openai.com/v1,
+    /// http://localhost:11434/v1). Part of the store fingerprint.
+    #[arg(long, env = "SOVEREIGN_EMBED_URL", value_name = "URL")]
+    pub embed_url: Option<String>,
+    /// [http] Model name sent to the API. Part of the store fingerprint.
+    #[arg(long, env = "SOVEREIGN_EMBED_MODEL", value_name = "MODEL")]
+    pub embed_model: Option<String>,
+    /// [http] Name of the environment variable holding the API key (sent as a Bearer token;
+    /// unset or empty = no Authorization header).
+    #[arg(long, default_value = "SOVEREIGN_EMBED_API_KEY", value_name = "VAR")]
+    pub embed_api_key_env: String,
+    /// [http] Request this output dimension via the API's `dimensions` parameter (only some
+    /// models support it). Must be given again at query time.
+    #[arg(long, value_name = "N")]
+    pub embed_dimensions: Option<usize>,
+    /// [http] Connect timeout in seconds.
+    #[arg(long, default_value_t = 10, value_name = "SECS")]
+    pub embed_connect_timeout: u64,
+    /// [http] Per-request timeout in seconds.
+    #[arg(long, default_value_t = 120, value_name = "SECS")]
+    pub embed_timeout: u64,
+    /// [http] Retries after timeouts, connection errors and HTTP 408/429/5xx.
+    #[arg(long, default_value_t = 2, value_name = "N")]
+    pub embed_retries: u32,
+}
+
 /// `sovereign ingest`.
 #[derive(Debug, Args)]
 pub struct IngestArgs {
@@ -75,9 +119,11 @@ pub struct IngestArgs {
     pub paths: Vec<PathBuf>,
     #[command(flatten)]
     pub store: StoreArg,
-    /// Embedding dimension (fixed at store creation).
-    #[arg(long, default_value_t = sovereign_pipeline::HashEmbedder::DEFAULT_DIM)]
-    pub dim: usize,
+    /// Embedding dimension, fixed at store creation. hash: default 384. http: the model's
+    /// expected native dimension (default: discovered with one probe request); see
+    /// --embed-dimensions to request a reduced dimension instead.
+    #[arg(long)]
+    pub dim: Option<usize>,
     /// Target chunk size in bytes.
     #[arg(long, default_value_t = 1200)]
     pub chunk_bytes: usize,
@@ -87,7 +133,8 @@ pub struct IngestArgs {
     /// Chunks per embedding batch.
     #[arg(long, default_value_t = 64)]
     pub batch: usize,
-    /// Embedding workers (default: number of CPUs).
+    /// Embedding workers, i.e. concurrent batches (default: number of CPUs, max 16; with
+    /// `--embedder http`, max 4 concurrent requests).
     #[arg(long)]
     pub workers: Option<usize>,
     /// Keep duplicate chunks.
@@ -95,6 +142,8 @@ pub struct IngestArgs {
     pub no_dedup: bool,
     #[command(flatten)]
     pub graph: GraphArgs,
+    #[command(flatten)]
+    pub embed: EmbedArgs,
 }
 
 /// `sovereign query`.
@@ -120,6 +169,8 @@ pub struct QueryArgs {
     /// Repeat the search N times and report latency percentiles.
     #[arg(long, default_value_t = 1)]
     pub repeat: usize,
+    #[command(flatten)]
+    pub embed: EmbedArgs,
 }
 
 /// `sovereign compact`.
