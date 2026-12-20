@@ -381,3 +381,43 @@ fn small_dimension_store_reports_mismatch_and_empty_queries_are_refused() {
     good.extend(http);
     ok(&sovereign(&good));
 }
+
+#[test]
+fn trailing_dot_localhost_gets_no_loopback_exceptions() {
+    // `localhost.` is resolved through DNS (hosts files map only `localhost`), so it must be
+    // treated like any remote host: environment proxy applies, no plaintext API key.
+    let (proxy, proxy_log) = fake_proxy();
+    let tmp = tempfile::tempdir().unwrap();
+    corpus(tmp.path());
+    let store = tmp.path().join("store");
+    let base = [
+        "ingest",
+        tmp.path().to_str().unwrap(),
+        "-i",
+        store.to_str().unwrap(),
+        "--no-sync",
+        "--embedder",
+        "http",
+        "--embed-url",
+        "http://localhost.:9/v1",
+        "--embed-model",
+        "m",
+        "--embed-retries",
+        "0",
+        "--embed-timeout",
+        "5",
+    ];
+
+    let mut with_key = base.to_vec();
+    with_key.extend(["--embed-api-key-env", "SOVEREIGN_TEST_KEY"]);
+    let err = fail(&sovereign_with_proxy(&with_key, Some(&proxy)));
+    assert!(err.contains("plain HTTP") && err.contains("`localhost.`"), "{err}");
+    assert!(proxy_log.lock().unwrap().is_empty());
+
+    let mut no_key = base.to_vec();
+    no_key.extend(["--embed-api-key-env", "SOVEREIGN_TEST_UNSET_KEY_VAR"]);
+    fail(&sovereign_with_proxy(&no_key, Some(&proxy)));
+    let seen = proxy_log.lock().unwrap();
+    assert_eq!(seen.len(), 1, "`localhost.` must not bypass the proxy: {seen:?}");
+    assert!(seen[0].contains("localhost.:9"), "{seen:?}");
+}

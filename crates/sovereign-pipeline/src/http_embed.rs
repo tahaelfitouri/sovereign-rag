@@ -172,13 +172,14 @@ fn url_host(url: &str) -> &str {
 }
 
 /// `localhost`, `127.0.0.0/8`, `::1` and IPv4-mapped loopback. Other names (even ones that
-/// happen to resolve to loopback) are treated as remote.
+/// happen to resolve to loopback) are treated as remote. In particular the fully-qualified
+/// `localhost.` is remote: hosts files typically map only `localhost`, so the trailing-dot form
+/// is resolved through DNS and may point anywhere.
 fn is_loopback_host(host: &str) -> bool {
-    let h = host.strip_suffix('.').unwrap_or(host);
-    if h.eq_ignore_ascii_case("localhost") {
+    if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    match h.parse::<IpAddr>() {
+    match host.parse::<IpAddr>() {
         Ok(IpAddr::V4(v4)) => v4.is_loopback(),
         Ok(IpAddr::V6(v6)) => {
             v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v| v.is_loopback())
@@ -554,7 +555,9 @@ mod tests {
     fn loopback_detection() {
         for (url, host, lo) in [
             ("http://localhost:11434/v1", "localhost", true),
-            ("http://LOCALHOST./v1", "LOCALHOST.", true),
+            ("http://LOCALHOST/v1", "LOCALHOST", true),
+            ("http://localhost.:11434/v1", "localhost.", false),
+            ("http://LOCALHOST./v1", "LOCALHOST.", false),
             ("http://127.0.0.1/v1", "127.0.0.1", true),
             ("http://127.8.9.10:80", "127.8.9.10", true),
             ("http://[::1]:8000/v1", "::1", true),
@@ -579,6 +582,11 @@ mod tests {
         let err = key("http://embeddings.example.com/v1").unwrap_err().0;
         assert!(err.contains("plain HTTP") && !err.contains("sk-plaintext-check"), "{err}");
         assert!(key("http://10.1.2.3:8000/v1").is_err());
+        // Regression: `localhost.` is DNS-resolved, so it gets no loopback exceptions.
+        let err = key("http://localhost.:8000/v1").unwrap_err().0;
+        assert!(err.contains("plain HTTP") && err.contains("`localhost.`"), "{err}");
+        assert!(key("https://localhost.:8000/v1").is_ok());
+        assert!(!emb("http://localhost.:8000/v1", "m", 8, None).is_loopback());
         for ok in [
             "https://embeddings.example.com/v1",
             "http://localhost:8000/v1",
